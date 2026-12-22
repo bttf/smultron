@@ -3,7 +3,7 @@
 // and polling of /api/pairing-status until the extension says hello.
 // Talks ONLY to the pairing API routes — never to the DB (Hard rule #2).
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { skipPairingAction } from "../lib/pairingActions";
 
 type GenerateState =
@@ -17,10 +17,12 @@ const POLL_MS = 3000;
 
 /**
  * Polls `url` (/api/pairing-status) every ~3s, null = off; on paired -> true
- * it refreshes the route so the server component re-renders. Returns whether
- * the CURRENT url reported paired, so a new token starts waiting afresh.
+ * it refreshes the route so the server component re-renders. `paired` is about
+ * the CURRENT url, so a new token starts waiting afresh. `onGone` fires when a
+ * polled `?tokenId=` no longer exists (revoked while waiting); pass a stable
+ * function.
  */
-function usePairingPoll(url: string | null): boolean {
+function usePairingPoll(url: string | null, onGone?: () => void): boolean {
 	const router = useRouter();
 	const [pairedUrl, setPairedUrl] = useState<string | null>(null);
 	const paired = url !== null && pairedUrl === url;
@@ -37,10 +39,18 @@ function usePairingPoll(url: string | null): boolean {
 				if (!res.ok) {
 					return;
 				}
-				const body = (await res.json()) as { paired?: boolean };
-				if (!cancelled && body.paired) {
+				const body = (await res.json()) as {
+					paired?: boolean;
+					hasToken?: boolean;
+				};
+				if (cancelled) {
+					return;
+				}
+				if (body.paired) {
 					setPairedUrl(url);
 					router.refresh();
+				} else if (body.hasToken === false) {
+					onGone?.();
 				}
 			} catch {
 				// Transient network error — next tick retries.
@@ -53,7 +63,7 @@ function usePairingPoll(url: string | null): boolean {
 			cancelled = true;
 			clearInterval(id);
 		};
-	}, [url, paired, router]);
+	}, [url, paired, router, onGone]);
 
 	return paired;
 }
@@ -90,18 +100,23 @@ function CopyButton({ text }: { text: string }) {
  */
 export function PairingTokenPanel({
 	poll,
+	hasUnusedToken = false,
 }: {
 	poll: "always" | "after-generate";
+	/** Explains that an earlier token still works, until a new one is shown. */
+	hasUnusedToken?: boolean;
 }) {
 	const router = useRouter();
 	const [state, setState] = useState<GenerateState>({ phase: "idle" });
 	const [name, setName] = useState("");
+	const reset = useCallback(() => setState({ phase: "idle" }), []);
 	const paired = usePairingPoll(
 		poll === "always"
 			? "/api/pairing-status"
 			: state.phase === "revealed"
 				? `/api/pairing-status?tokenId=${state.id}`
 				: null,
+		poll === "after-generate" ? reset : undefined,
 	);
 
 	const generate = async () => {
@@ -142,7 +157,7 @@ export function PairingTokenPanel({
 				<p className="text-sm text-muted-foreground">Extension paired.</p>
 				<button
 					type="button"
-					onClick={() => setState({ phase: "idle" })}
+					onClick={reset}
 					className="rounded-md border border-border px-3 py-1.5 text-sm hover:bg-accent"
 				>
 					Add another token
@@ -168,6 +183,12 @@ export function PairingTokenPanel({
 				</>
 			) : (
 				<>
+					{hasUnusedToken ? (
+						<p className="text-sm text-muted-foreground">
+							You already generated a token that hasn&apos;t connected yet. It
+							still works; generate another if you no longer have it.
+						</p>
+					) : null}
 					<form
 						className="flex gap-2"
 						onSubmit={(event) => {
@@ -228,13 +249,7 @@ export function PairingGate({ hasToken }: { hasToken: boolean }) {
 				<li>This page unlocks automatically once the extension connects.</li>
 			</ol>
 
-			{hasToken ? (
-				<p className="text-sm text-muted-foreground">
-					You already generated a token that hasn&apos;t connected yet. It still
-					works; generate another if you no longer have it.
-				</p>
-			) : null}
-			<PairingTokenPanel poll="always" />
+			<PairingTokenPanel poll="always" hasUnusedToken={hasToken} />
 
 			<form action={skipPairingAction} className="border-t border-border pt-4">
 				<button

@@ -1,6 +1,7 @@
 // GET /api/pairing-status — SPEC §7/§8. Session-authed. `paired` is true
 // once ANY of the user's tokens has said /api/hello (paired_at set), or, with
-// `?tokenId=`, once THAT token has. Polled by the pairing UI every ~3s.
+// `?tokenId=`, once THAT token has. `hasToken` is false when
+// there is no such token (never issued, or revoked). Polled every ~3s.
 import { z } from "zod";
 import { db } from "../../../db";
 import { getAuthedUser } from "../../../lib/auth";
@@ -27,6 +28,7 @@ export async function GET(request: Request) {
 		);
 	}
 
-	const { paired } = await getPairingStatus(db, user.id, parsed.data.tokenId);
-	return Response.json({ paired });
+	return Response.json(
+		await getPairingStatus(db, user.id, parsed.data.tokenId),
+	);
 }

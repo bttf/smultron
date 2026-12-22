@@ -1,6 +1,6 @@
 // POST /api/hello — SPEC §8. Extension pairing handshake: token auth, body
-// exactly `{}`, sets THIS token's paired_at on its FIRST hello only (§3: "set on first
-// /api/hello" — subsequent hellos must not move the pairing time).
+// exactly `{}`, sets the authenticating token's paired_at on its FIRST hello
+// only (§3) — subsequent hellos must not move the pairing time.
 import { z } from "zod";
 import { db } from "../../../db";
 import { authenticateApiToken } from "../../../lib/apiTokenAuth";

@@ -268,6 +268,7 @@ All inputs Zod-validated; unknown fields rejected.
 
 -   `POST /api/hello` — body `{}`; token auth; sets the authenticating token's `paired_at` (first hello only); returns `{ok:true}`.
 -   `POST /api/pairing/token` — session auth; body `{ name?: string }` (≤ 60 chars, blank → null); adds a token, returns `{ id, token }` (the raw token, shown once).
+-   `GET /api/pairing-status` — session auth; optional `?tokenId=`; returns `{ paired, hasToken }` across all the user's tokens, or for just that one (`hasToken: false` = no such token, e.g. revoked). Unknown params → 400.
 -   `DELETE /api/pairing/token/:id` — session auth; revokes one token (hard delete). `204`; `404` for an unknown or another user's id.
 -   `POST /api/sync` — token auth; body:
     ```ts

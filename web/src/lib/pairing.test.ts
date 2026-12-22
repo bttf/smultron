@@ -276,6 +276,15 @@ describe("0017_multiple-api-tokens", () => {
 					createdAt: new Date("2026-01-01Z"),
 				},
 			]);
+
+			const insert = (user: string, hash: string) =>
+				old.exec(
+					`INSERT INTO smultron.api_tokens (user_id, token_hash) VALUES ('${user}', '${hash}')`,
+				);
+			await insert(USER_A, "second-hash");
+			await expect(insert(USER_A, "existing-hash")).rejects.toThrow(/unique/);
+			// The FK to auth.users survives the primary-key swap.
+			await expect(insert(USER_B, "third-hash")).rejects.toThrow(/foreign key/);
 		} finally {
 			await old.close();
 		}
