@@ -5,13 +5,13 @@
 // same encoding `authenticateApiToken` (apiTokenAuth.ts) hashes Bearer tokens
 // with, so a token issued here is found by that lookup verbatim.
 //
-// Regenerating a token REPLACES the stored hash and resets `paired_at` to
-// NULL: the old token stops authenticating immediately AND the user is
-// un-paired — the extension must save the new token and send /api/hello again
-// before /api/sync traffic counts as paired.
+// A user may hold SEVERAL tokens, one per browser/machine. Issuing one never
+// affects the others; each is paired by its own first /api/hello and revoked
+// on its own. Revoking hard-deletes the row, so it 401s immediately.
 import { createHash, randomBytes } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, count, desc, eq, isNull, sql } from "drizzle-orm";
 import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
+import { z } from "zod";
 import { apiTokens } from "../db/schema";
 
 // Accept any Drizzle Postgres database (postgres-js in prod, PGlite in
@@ -20,6 +20,19 @@ import { apiTokens } from "../db/schema";
 export type PairingDb = PgDatabase<PgQueryResultHKT, any, any>;
 
 export const TOKEN_BYTES = 32;
+export const TOKEN_NAME_MAX = 60;
+
+/** A token id arriving as a string (route param / query string). */
+export const tokenIdSchema = z
+	.string()
+	.regex(/^[1-9]\d*$/, "id must be a positive integer")
+	.transform(Number)
+	.pipe(z.number().max(Number.MAX_SAFE_INTEGER));
+
+/** Body of POST /api/pairing/token — unknown fields rejected. */
+export const issueTokenBodySchema = z.strictObject({
+	name: z.string().trim().max(TOKEN_NAME_MAX).optional(),
+});
 
 // Cookie set by skipPairingAction when the user dismisses the pairing gate
 // on `/` (they can add bookmarks from the site without the extension, m11).
@@ -38,10 +51,8 @@ export function hashToken(raw: string): string {
 }
 
 /**
- * Issues a fresh pairing token for the user (PK user_id — one token per
- * user). Upsert: a first-time generate inserts; a regenerate overwrites the
- * hash, resets paired_at to NULL (un-pairs), and refreshes created_at to the
- * new token's creation time.
+ * Issues an ADDITIONAL pairing token for the user, unpaired until its own
+ * first /api/hello. A blank name is stored as NULL.
  *
  * Returns the RAW token — the only place it ever exists outside the
  * caller's response; it is never stored or logged.
@@ -49,38 +60,78 @@ export function hashToken(raw: string): string {
 export async function issuePairingToken(
 	db: PairingDb,
 	userId: string,
-): Promise<string> {
-	const raw = generateRawToken();
-	const tokenHash = hashToken(raw);
-
-	await db
+	name?: string,
+): Promise<{ id: number; token: string }> {
+	const token = generateRawToken();
+	const [row] = await db
 		.insert(apiTokens)
-		.values({ userId, tokenHash, pairedAt: null })
-		.onConflictDoUpdate({
-			target: apiTokens.userId,
-			set: { tokenHash, pairedAt: null, createdAt: sql`now()` },
-		});
+		.values({ userId, name: name?.trim() || null, tokenHash: hashToken(token) })
+		.returning({ id: apiTokens.id });
+	return { id: row.id, token };
+}
 
-	return raw;
+/** Sets paired_at on a token's FIRST hello only — later hellos never move it. */
+export async function markTokenPaired(
+	db: PairingDb,
+	tokenId: number,
+): Promise<void> {
+	await db
+		.update(apiTokens)
+		.set({ pairedAt: sql`now()` })
+		.where(and(eq(apiTokens.id, tokenId), isNull(apiTokens.pairedAt)));
+}
+
+/** The user's tokens, newest first. Never includes the hash. */
+export async function listPairingTokens(db: PairingDb, userId: string) {
+	return db
+		.select({
+			id: apiTokens.id,
+			name: apiTokens.name,
+			pairedAt: apiTokens.pairedAt,
+			createdAt: apiTokens.createdAt,
+		})
+		.from(apiTokens)
+		.where(eq(apiTokens.userId, userId))
+		.orderBy(desc(apiTokens.id));
+}
+
+/** Revokes one token; false when the id is unknown or another user's. */
+export async function revokePairingToken(
+	db: PairingDb,
+	userId: string,
+	tokenId: number,
+): Promise<boolean> {
+	const rows = await db
+		.delete(apiTokens)
+		.where(and(eq(apiTokens.id, tokenId), eq(apiTokens.userId, userId)))
+		.returning({ id: apiTokens.id });
+	return rows.length > 0;
 }
 
 export type PairingStatus = {
-	/** A token row exists AND the extension has said hello (paired_at set). */
+	/** At least one token has said hello (paired_at set). */
 	paired: boolean;
-	/** A token has been generated (whether or not it's been paired yet). */
+	/** At least one token exists, paired or not. */
 	hasToken: boolean;
 };
 
+/**
+ * Pairing status across all the user's tokens, or of just `tokenId` — how the
+ * UI waits for a NEW token while an older one is already paired.
+ */
 export async function getPairingStatus(
 	db: PairingDb,
 	userId: string,
+	tokenId?: number,
 ): Promise<PairingStatus> {
-	const rows = await db
-		.select({ pairedAt: apiTokens.pairedAt })
+	const [row] = await db
+		.select({ tokens: count(), paired: count(apiTokens.pairedAt) })
 		.from(apiTokens)
-		.where(eq(apiTokens.userId, userId))
-		.limit(1);
-
-	const row = rows[0];
-	return { hasToken: row !== undefined, paired: row?.pairedAt != null };
+		.where(
+			and(
+				eq(apiTokens.userId, userId),
+				tokenId === undefined ? undefined : eq(apiTokens.id, tokenId),
+			),
+		);
+	return { hasToken: row.tokens > 0, paired: row.paired > 0 };
 }

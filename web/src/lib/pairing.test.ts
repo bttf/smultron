@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { drizzle, type PgliteDatabase } from "drizzle-orm/pglite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import * as schema from "../db/schema";
@@ -17,6 +17,10 @@ import {
 	getPairingStatus,
 	hashToken,
 	issuePairingToken,
+	issueTokenBodySchema,
+	listPairingTokens,
+	markTokenPaired,
+	revokePairingToken,
 } from "./pairing";
 
 const USER_A = "11111111-1111-4111-8111-111111111111";
@@ -80,20 +84,8 @@ async function lookupByRawToken(raw: string) {
 	return rows[0] ?? null;
 }
 
-/** Replicates /api/hello: set paired_at = now() only when currently null. */
-async function helloStyleUpdate(userId: string) {
-	await db
-		.update(apiTokens)
-		.set({ pairedAt: sql`now()` })
-		.where(and(eq(apiTokens.userId, userId), isNull(apiTokens.pairedAt)));
-}
-
-async function tokenRow(userId: string) {
-	const rows = await db
-		.select()
-		.from(apiTokens)
-		.where(eq(apiTokens.userId, userId))
-		.limit(1);
+async function tokenRow(id: number) {
+	const rows = await db.select().from(apiTokens).where(eq(apiTokens.id, id));
 	return rows[0];
 }
 
@@ -128,109 +120,164 @@ describe("hashToken", () => {
 
 describe("issuePairingToken", () => {
 	it("stores the sha256 hex of the returned raw token, unpaired", async () => {
-		const raw = await issuePairingToken(db, USER_A);
-		expect(raw).toMatch(/^[A-Za-z0-9_-]{43}$/);
+		const { id, token } = await issuePairingToken(db, USER_A, "  Laptop ");
+		expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
 
-		const row = await tokenRow(USER_A);
-		expect(row.tokenHash).toBe(hashToken(raw));
+		const row = await tokenRow(id);
+		expect(row.tokenHash).toBe(hashToken(token));
+		expect(row.name).toBe("Laptop");
 		expect(row.pairedAt).toBeNull();
 		expect(Math.abs(row.createdAt.getTime() - Date.now())).toBeLessThan(10_000);
 	});
 
-	it("bearer-style hash lookup resolves the raw token to the user", async () => {
-		const raw = await issuePairingToken(db, USER_A);
-
-		const found = await lookupByRawToken(raw);
-		expect(found).toEqual({ userId: USER_A, pairedAt: null });
-
-		// A token that was never issued finds nothing.
-		expect(await lookupByRawToken(generateRawToken())).toBeNull();
+	it("stores a blank or missing name as NULL", async () => {
+		const blank = await issuePairingToken(db, USER_A, "  ");
+		const missing = await issuePairingToken(db, USER_A);
+		expect((await tokenRow(blank.id)).name).toBeNull();
+		expect((await tokenRow(missing.id)).name).toBeNull();
 	});
 
-	it("regenerate replaces the hash — the old token stops matching", async () => {
-		const oldRaw = await issuePairingToken(db, USER_A);
-		const newRaw = await issuePairingToken(db, USER_A);
-		expect(newRaw).not.toBe(oldRaw);
+	it("adds a token without invalidating or un-pairing the existing one", async () => {
+		const first = await issuePairingToken(db, USER_A);
+		await markTokenPaired(db, first.id);
+		const before = await tokenRow(first.id);
 
-		expect(await lookupByRawToken(oldRaw)).toBeNull();
-		expect(await lookupByRawToken(newRaw)).toEqual({
+		const second = await issuePairingToken(db, USER_A);
+
+		expect(await tokenRow(first.id)).toEqual(before);
+		expect((await lookupByRawToken(first.token))?.userId).toBe(USER_A);
+		expect(await lookupByRawToken(second.token)).toEqual({
 			userId: USER_A,
 			pairedAt: null,
 		});
-
-		// Still one row per user (PK user_id).
-		const rows = await db.select().from(apiTokens);
-		expect(rows).toHaveLength(1);
+		expect(await lookupByRawToken(generateRawToken())).toBeNull();
 	});
+});
 
-	it("regenerate resets paired_at to NULL (un-pairs) and refreshes created_at", async () => {
-		await issuePairingToken(db, USER_A);
-		await helloStyleUpdate(USER_A);
+describe("issueTokenBodySchema", () => {
+	it("accepts an optional name; rejects unknown fields and long names", () => {
+		expect(issueTokenBodySchema.safeParse({}).success).toBe(true);
+		expect(issueTokenBodySchema.safeParse({ name: "Work" }).success).toBe(true);
+		expect(issueTokenBodySchema.safeParse({ nope: 1 }).success).toBe(false);
+		expect(
+			issueTokenBodySchema.safeParse({ name: "x".repeat(61) }).success,
+		).toBe(false);
+	});
+});
+
+describe("markTokenPaired", () => {
+	it("pairs only the given token and never moves its first pairing time", async () => {
+		const a = await issuePairingToken(db, USER_A);
+		const b = await issuePairingToken(db, USER_A);
+		await markTokenPaired(db, a.id);
+		expect((await tokenRow(a.id)).pairedAt).not.toBeNull();
+		expect((await tokenRow(b.id)).pairedAt).toBeNull();
+
 		const past = new Date("2024-01-15T12:00:00.000Z");
 		await db
 			.update(apiTokens)
-			.set({ createdAt: past })
-			.where(eq(apiTokens.userId, USER_A));
-		expect((await tokenRow(USER_A)).pairedAt).not.toBeNull();
-
-		await issuePairingToken(db, USER_A);
-
-		const row = await tokenRow(USER_A);
-		expect(row.pairedAt).toBeNull();
-		expect(Math.abs(row.createdAt.getTime() - Date.now())).toBeLessThan(10_000);
+			.set({ pairedAt: past })
+			.where(eq(apiTokens.id, a.id));
+		await markTokenPaired(db, a.id);
+		expect((await tokenRow(a.id)).pairedAt).toEqual(past);
 	});
 });
 
 describe("getPairingStatus", () => {
-	it("no row -> not paired, no token", async () => {
+	it("tracks no token -> unpaired token -> paired", async () => {
 		expect(await getPairingStatus(db, USER_A)).toEqual({
 			paired: false,
 			hasToken: false,
 		});
-	});
-
-	it("token generated but no hello yet -> hasToken without paired", async () => {
-		await issuePairingToken(db, USER_A);
+		const { id } = await issuePairingToken(db, USER_A);
 		expect(await getPairingStatus(db, USER_A)).toEqual({
 			paired: false,
 			hasToken: true,
 		});
-	});
-
-	it("hello-style update flips paired to true (and only sets it once)", async () => {
-		await issuePairingToken(db, USER_A);
-		await helloStyleUpdate(USER_A);
+		await markTokenPaired(db, id);
 		expect(await getPairingStatus(db, USER_A)).toEqual({
 			paired: true,
 			hasToken: true,
 		});
+	});
 
-		// Second hello must not move the original pairing time (/api/hello
-		// only sets paired_at when null).
-		const first = (await tokenRow(USER_A)).pairedAt;
-		await helloStyleUpdate(USER_A);
-		expect((await tokenRow(USER_A)).pairedAt).toEqual(first);
+	it("is per token when an id is given, and scoped to the user", async () => {
+		const old = await issuePairingToken(db, USER_A);
+		await markTokenPaired(db, old.id);
+		const fresh = await issuePairingToken(db, USER_A);
+
+		expect((await getPairingStatus(db, USER_A)).paired).toBe(true);
+		expect((await getPairingStatus(db, USER_A, fresh.id)).paired).toBe(false);
+		expect((await getPairingStatus(db, USER_A, old.id)).paired).toBe(true);
+		expect(await getPairingStatus(db, USER_B, old.id)).toEqual({
+			paired: false,
+			hasToken: false,
+		});
 	});
 });
 
-describe("per-user isolation", () => {
-	it("tokens, pairing, and regeneration are independent per user", async () => {
-		const rawA = await issuePairingToken(db, USER_A);
-		const rawB = await issuePairingToken(db, USER_B);
+describe("listPairingTokens", () => {
+	it("lists only the user's tokens, newest first, without hashes", async () => {
+		const a1 = await issuePairingToken(db, USER_A, "one");
+		const a2 = await issuePairingToken(db, USER_A, "two");
+		await issuePairingToken(db, USER_B, "other");
 
-		// Each raw token resolves to its own user.
-		expect((await lookupByRawToken(rawA))?.userId).toBe(USER_A);
-		expect((await lookupByRawToken(rawB))?.userId).toBe(USER_B);
+		const rows = await listPairingTokens(db, USER_A);
+		expect(rows.map((r) => r.id)).toEqual([a2.id, a1.id]);
+		expect(rows[0]).not.toHaveProperty("tokenHash");
+	});
+});
 
-		// Pairing A does not pair B.
-		await helloStyleUpdate(USER_A);
-		expect((await getPairingStatus(db, USER_A)).paired).toBe(true);
-		expect((await getPairingStatus(db, USER_B)).paired).toBe(false);
+describe("revokePairingToken", () => {
+	it("stops only that token from authenticating", async () => {
+		const a = await issuePairingToken(db, USER_A);
+		const b = await issuePairingToken(db, USER_A);
 
-		// Regenerating A leaves B's token valid and A's pairing reset.
-		await issuePairingToken(db, USER_A);
-		expect(await lookupByRawToken(rawA)).toBeNull();
-		expect((await lookupByRawToken(rawB))?.userId).toBe(USER_B);
-		expect((await getPairingStatus(db, USER_A)).paired).toBe(false);
+		expect(await revokePairingToken(db, USER_A, a.id)).toBe(true);
+		expect(await lookupByRawToken(a.token)).toBeNull();
+		expect((await lookupByRawToken(b.token))?.userId).toBe(USER_A);
+		expect(await revokePairingToken(db, USER_A, a.id)).toBe(false);
+	});
+
+	it("cannot revoke another user's token", async () => {
+		const a = await issuePairingToken(db, USER_A);
+		expect(await revokePairingToken(db, USER_B, a.id)).toBe(false);
+		expect((await lookupByRawToken(a.token))?.userId).toBe(USER_A);
+	});
+});
+
+describe("0017_multiple-api-tokens", () => {
+	it("keeps an existing paired token intact", async () => {
+		const old = new PGlite({ extensions: { pg_trgm } });
+		try {
+			await old.exec(
+				"CREATE SCHEMA auth; CREATE TABLE auth.users (id uuid PRIMARY KEY);",
+			);
+			const journal = JSON.parse(
+				readFileSync(join(drizzleDir, "meta/_journal.json"), "utf8"),
+			) as { entries: Array<{ tag: string }> };
+			for (const { tag } of journal.entries) {
+				if (tag === "0017_multiple-api-tokens") {
+					await old.exec(`
+						INSERT INTO auth.users (id) VALUES ('${USER_A}');
+						INSERT INTO smultron.api_tokens (user_id, token_hash, paired_at, created_at)
+						VALUES ('${USER_A}', 'existing-hash', '2026-01-02Z', '2026-01-01Z');`);
+				}
+				await old.exec(readFileSync(join(drizzleDir, `${tag}.sql`), "utf8"));
+			}
+			const rows = await drizzle(old, { schema }).select().from(apiTokens);
+			expect(rows).toEqual([
+				{
+					id: 1,
+					userId: USER_A,
+					name: null,
+					tokenHash: "existing-hash",
+					pairedAt: new Date("2026-01-02Z"),
+					createdAt: new Date("2026-01-01Z"),
+				},
+			]);
+		} finally {
+			await old.close();
+		}
 	});
 });

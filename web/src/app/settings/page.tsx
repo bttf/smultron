@@ -1,13 +1,14 @@
-// /settings — session-gated. Pairing status + token regeneration (one-time
+// /settings — session-gated. Extension tokens (list, revoke, add — one-time
 // display, same endpoint as the gate) and sign-out.
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { PairingTokenPanel } from "../../components/pairing";
 import { ThemeSelect } from "../../components/theme-select";
+import { TokenList } from "../../components/token-list";
 import { db } from "../../db";
 import { getAuthState } from "../../lib/auth";
 import { signOutAction } from "../../lib/authActions";
-import { getPairingStatus } from "../../lib/pairing";
+import { listPairingTokens } from "../../lib/pairing";
 
 export default async function SettingsPage() {
 	const auth = await getAuthState();
@@ -18,7 +19,7 @@ export default async function SettingsPage() {
 		redirect("/not-allowed");
 	}
 
-	const pairing = await getPairingStatus(db, auth.user.id);
+	const tokens = await listPairingTokens(db, auth.user.id);
 
 	return (
 		<main className="mx-auto flex w-full max-w-lg flex-1 flex-col gap-8 p-8">
@@ -35,14 +36,18 @@ export default async function SettingsPage() {
 			<section className="flex flex-col gap-3">
 				<h2 className="font-medium">Extension pairing</h2>
 				<p className="text-sm text-muted-foreground">
-					Status:{" "}
-					{pairing.paired
-						? "paired"
-						: pairing.hasToken
-							? "token generated, waiting for the extension"
-							: "no token generated yet"}
+					Use a separate token for each browser or computer. Revoking one
+					disconnects only the extension using it.
 				</p>
-				<PairingTokenPanel hasToken={pairing.hasToken} poll="after-generate" />
+				<TokenList
+					tokens={tokens.map((token) => ({
+						id: token.id,
+						name: token.name,
+						paired: token.pairedAt !== null,
+						created: token.createdAt.toISOString().slice(0, 10),
+					}))}
+				/>
+				<PairingTokenPanel poll="after-generate" />
 			</section>
 
 			<section className="flex flex-col gap-3">

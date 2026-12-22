@@ -10,34 +10,36 @@ type GenerateState =
 	| { phase: "idle" }
 	| { phase: "loading" }
 	// The one and only time the raw token is visible.
-	| { phase: "revealed"; token: string }
+	| { phase: "revealed"; id: number; token: string }
 	| { phase: "error"; message: string };
 
 const POLL_MS = 3000;
 
 /**
- * Polls /api/pairing-status every ~3s while `active`; on paired -> true it
- * refreshes the route so the server component re-renders unlocked.
+ * Polls `url` (/api/pairing-status) every ~3s, null = off; on paired -> true
+ * it refreshes the route so the server component re-renders. Returns whether
+ * the CURRENT url reported paired, so a new token starts waiting afresh.
  */
-function usePairingPoll(active: boolean): boolean {
+function usePairingPoll(url: string | null): boolean {
 	const router = useRouter();
-	const [paired, setPaired] = useState(false);
+	const [pairedUrl, setPairedUrl] = useState<string | null>(null);
+	const paired = url !== null && pairedUrl === url;
 
 	useEffect(() => {
-		if (!active || paired) {
+		if (url === null || paired) {
 			return;
 		}
 		let cancelled = false;
 
 		const tick = async () => {
 			try {
-				const res = await fetch("/api/pairing-status", { cache: "no-store" });
+				const res = await fetch(url, { cache: "no-store" });
 				if (!res.ok) {
 					return;
 				}
 				const body = (await res.json()) as { paired?: boolean };
 				if (!cancelled && body.paired) {
-					setPaired(true);
+					setPairedUrl(url);
 					router.refresh();
 				}
 			} catch {
@@ -51,7 +53,7 @@ function usePairingPoll(active: boolean): boolean {
 			cancelled = true;
 			clearInterval(id);
 		};
-	}, [active, paired, router]);
+	}, [url, paired, router]);
 
 	return paired;
 }
@@ -78,22 +80,28 @@ function CopyButton({ text }: { text: string }) {
 }
 
 /**
- * Generate/regenerate button + one-time token reveal.
+ * Generate button + one-time token reveal. Every generate ADDS a token;
+ * existing ones keep working.
  *
- * `poll`: "always" keeps polling from mount (the gate on `/` — a token from
- * a previous visit may get paired while this page is open); "after-generate"
- * only polls once a new token has been revealed (settings).
+ * `poll`: "always" polls from mount for ANY paired token (the gate on `/` — a
+ * token from a previous visit may get paired while this page is open);
+ * "after-generate" waits for the newly revealed token specifically (settings,
+ * where another token is usually paired already).
  */
 export function PairingTokenPanel({
-	hasToken,
 	poll,
 }: {
-	hasToken: boolean;
 	poll: "always" | "after-generate";
 }) {
+	const router = useRouter();
 	const [state, setState] = useState<GenerateState>({ phase: "idle" });
+	const [name, setName] = useState("");
 	const paired = usePairingPoll(
-		poll === "always" || state.phase === "revealed",
+		poll === "always"
+			? "/api/pairing-status"
+			: state.phase === "revealed"
+				? `/api/pairing-status?tokenId=${state.id}`
+				: null,
 	);
 
 	const generate = async () => {
@@ -102,16 +110,18 @@ export function PairingTokenPanel({
 			const res = await fetch("/api/pairing/token", {
 				method: "POST",
 				headers: { "content-type": "application/json" },
-				body: "{}",
+				body: JSON.stringify({ name }),
 			});
 			if (!res.ok) {
 				throw new Error(`request failed (${res.status})`);
 			}
-			const body = (await res.json()) as { token?: string };
-			if (!body.token) {
+			const body = (await res.json()) as { id?: number; token?: string };
+			if (!body.token || body.id === undefined) {
 				throw new Error("no token in response");
 			}
-			setState({ phase: "revealed", token: body.token });
+			setState({ phase: "revealed", id: body.id, token: body.token });
+			setName("");
+			router.refresh(); // the settings list shows the new row
 		} catch (err) {
 			setState({
 				phase: "error",
@@ -120,12 +130,24 @@ export function PairingTokenPanel({
 		}
 	};
 
-	// True once a token has been issued at some point — a regenerate must warn.
-	const isRegenerate = hasToken || state.phase === "revealed";
+	if (paired && poll === "always") {
+		return (
+			<p className="text-sm text-muted-foreground">Paired. Reloading&hellip;</p>
+		);
+	}
 
 	if (paired) {
 		return (
-			<p className="text-sm text-muted-foreground">Paired. Reloading&hellip;</p>
+			<div className="flex items-center gap-3">
+				<p className="text-sm text-muted-foreground">Extension paired.</p>
+				<button
+					type="button"
+					onClick={() => setState({ phase: "idle" })}
+					className="rounded-md border border-border px-3 py-1.5 text-sm hover:bg-accent"
+				>
+					Add another token
+				</button>
+			</div>
 		);
 	}
 
@@ -146,27 +168,30 @@ export function PairingTokenPanel({
 				</>
 			) : (
 				<>
-					{isRegenerate ? (
-						<p className="text-sm text-muted-foreground">
-							A token already exists. Regenerating invalidates it and un-pairs
-							the extension — you&apos;ll need to paste the new token into the
-							extension options again.
-						</p>
-					) : null}
-					<div>
+					<form
+						className="flex gap-2"
+						onSubmit={(event) => {
+							event.preventDefault();
+							generate();
+						}}
+					>
+						<input
+							type="text"
+							value={name}
+							onChange={(event) => setName(event.target.value)}
+							maxLength={60}
+							aria-label="Token name (optional)"
+							placeholder="Name, e.g. Work laptop (optional)"
+							className="min-w-0 flex-1 rounded-md border border-border bg-background px-3 py-2 text-sm"
+						/>
 						<button
-							type="button"
-							onClick={generate}
+							type="submit"
 							disabled={state.phase === "loading"}
-							className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+							className="shrink-0 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
 						>
-							{state.phase === "loading"
-								? "Generating…"
-								: isRegenerate
-									? "Regenerate token"
-									: "Generate token"}
+							{state.phase === "loading" ? "Generating…" : "Generate token"}
 						</button>
-					</div>
+					</form>
 					{state.phase === "error" ? (
 						<p className="text-sm text-destructive">
 							Could not generate a token: {state.message}
@@ -203,7 +228,13 @@ export function PairingGate({ hasToken }: { hasToken: boolean }) {
 				<li>This page unlocks automatically once the extension connects.</li>
 			</ol>
 
-			<PairingTokenPanel hasToken={hasToken} poll="always" />
+			{hasToken ? (
+				<p className="text-sm text-muted-foreground">
+					You already generated a token that hasn&apos;t connected yet. It still
+					works; generate another if you no longer have it.
+				</p>
+			) : null}
+			<PairingTokenPanel poll="always" />
 
 			<form action={skipPairingAction} className="border-t border-border pt-4">
 				<button

@@ -102,10 +102,16 @@ export const bookmarks = smultron
 
 export const apiTokens = smultron
 	.table("api_tokens", {
-		userId: uuid("user_id").primaryKey(),
-		// sha256 of the token; raw token never stored.
-		tokenHash: text("token_hash").notNull(),
-		// Set on first /api/hello.
+		// A user may hold several tokens, one per browser/machine (SPEC §7).
+		id: bigint("id", { mode: "number" })
+			.primaryKey()
+			.generatedAlwaysAsIdentity(),
+		userId: uuid("user_id").notNull(),
+		// Optional user-supplied label; null = unnamed.
+		name: text("name"),
+		// sha256 of the token; raw token never stored. UNIQUE: the auth lookup key.
+		tokenHash: text("token_hash").notNull().unique(),
+		// Set on THIS token's first /api/hello.
 		pairedAt: timestamp("paired_at", { withTimezone: true }),
 		createdAt: timestamp("created_at", { withTimezone: true })
 			.notNull()

@@ -120,6 +120,13 @@
       "when": 1790875354435,
       "tag": "0016_snapshots-auth-fk",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1797962660155,
+      "tag": "0017_multiple-api-tokens",
+      "breakpoints": true
     }
   ]
 }

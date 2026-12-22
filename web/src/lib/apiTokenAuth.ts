@@ -9,6 +9,8 @@ import { apiTokens } from "../db/schema";
 import { hashToken } from "./pairing";
 
 export type ApiTokenAuth = {
+	/** Which of the user's tokens authenticated the request. */
+	tokenId: number;
 	userId: string;
 	pairedAt: Date | null;
 };
@@ -36,7 +38,11 @@ export async function authenticateApiToken(
 	const tokenHash = hashToken(token);
 
 	const rows = await db
-		.select({ userId: apiTokens.userId, pairedAt: apiTokens.pairedAt })
+		.select({
+			tokenId: apiTokens.id,
+			userId: apiTokens.userId,
+			pairedAt: apiTokens.pairedAt,
+		})
 		.from(apiTokens)
 		.where(eq(apiTokens.tokenHash, tokenHash))
 		.limit(1);
