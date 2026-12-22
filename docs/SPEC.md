@@ -49,9 +49,11 @@ create table smultron.bookmarks (
 );
 
 create table smultron.api_tokens (
-  user_id     uuid primary key references auth.users(id),
-  token_hash  text not null,             -- sha256 of the token; raw token never stored
-  paired_at   timestamptz,               -- set on first /api/hello
+  id          bigint generated always as identity primary key,
+  user_id     uuid not null references auth.users(id),  -- several tokens per user, one per browser/machine
+  name        text,                      -- optional label; null = unnamed
+  token_hash  text not null unique,      -- sha256 of the token; raw token never stored
+  paired_at   timestamptz,               -- set on THIS token's first /api/hello
   created_at  timestamptz not null default now()
 );
 
@@ -247,12 +249,12 @@ Server normalizes the URL and looks up `smultron.bookmarks` by `(user_id, url_no
 
 ### Extension pairing
 
--   After first login, if the user's `api_tokens.paired_at` is null, the site blocks the happy path with a dialog:
+-   After first login, if none of the user's `api_tokens` rows has `paired_at` set, the site blocks the happy path with a dialog:
     1. Server generates a random token (32 bytes, base64url), stores its sha256 in `smultron.api_tokens`, shows the raw token once with a copy button + extension install/options instructions.
     2. Dialog polls `GET /api/pairing-status` every few seconds.
-    3. Extension options page saves the token and sends `POST /api/hello`; server verifies hash, sets `paired_at`.
+    3. Extension options page saves the token and sends `POST /api/hello`; server verifies hash, sets that token's `paired_at`.
     4. Dialog sees `paired: true` → unlocks the feed.
--   "Regenerate token" available in site settings — invalidates the old token, resets `paired_at` to null (the extension must save the new token and re-hello), and refreshes `api_tokens.created_at`. A user with no `api_tokens` row at all is treated as unpaired. (Recorded from implementation, 2026-08-01.)
+-   **Multiple tokens (2026-12-22):** a user may hold several tokens, one per browser/machine. Site settings lists them (name, paired state, created date — never the value), adds new ones, and revokes them individually. Adding a token never affects existing ones; revoking hard-deletes the row, so only the extension using it starts getting 401s. This replaces the original single "Regenerate token". While waiting for a new token, settings polls `GET /api/pairing-status?tokenId=<id>`, because the user-level status is already `paired` when any other token is.
 -   The gate is **skippable** (since m11 web adds work without the extension): a "Skip for now" CTA sets a long-lived `smultron_skip_pairing` cookie via a server action and `/` renders the feed while unpaired. Purely a per-browser UI preference — pairing state is untouched, token generation/pairing stays available in settings, and Bearer endpoints still 401 until a real pairing. (2026-08-03.)
 
 ### API auth
@@ -264,7 +266,10 @@ Server normalizes the URL and looks up `smultron.bookmarks` by `(user_id, url_no
 
 All inputs Zod-validated; unknown fields rejected.
 
--   `POST /api/hello` — body `{}`; token auth; sets `paired_at`; returns `{ok:true}`.
+-   `POST /api/hello` — body `{}`; token auth; sets the authenticating token's `paired_at` (first hello only); returns `{ok:true}`.
+-   `POST /api/pairing/token` — session auth; body `{ name?: string }` (≤ 60 chars, blank → null); adds a token, returns `{ id, token }` (the raw token, shown once).
+-   `GET /api/pairing-status` — session auth; optional `?tokenId=`; returns `{ paired, hasToken }` across all the user's tokens, or for just that one (`hasToken: false` = no such token, e.g. revoked). Unknown params → 400.
+-   `DELETE /api/pairing/token/:id` — session auth; revokes one token (hard delete). `204`; `404` for an unknown or another user's id.
 -   `POST /api/sync` — token auth; body:
     ```ts
     { mode: 'live' | 'backfill',

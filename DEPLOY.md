@@ -128,8 +128,9 @@ pressing `try again` resumes from where it stopped (SPEC §10).
 
 ## Notes
 
-- Regenerating the token (site → Settings) invalidates the old one AND
-  un-pairs: paste the new token in the extension options and Save again.
+- Each browser/machine gets its own token (site → Settings → Extension
+  pairing). Adding one leaves the others working; revoking one disconnects
+  only the extension using it.
 - No realtime anywhere — the feed polls every ~10s by design.
 - Soft deletes only for bookmarks: "archive" on the site; rows are never
   deleted. (Highlights are hard-delete by design.)

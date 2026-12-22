@@ -1,11 +1,10 @@
 // POST /api/hello — SPEC §8. Extension pairing handshake: token auth, body
-// exactly `{}`, sets paired_at on FIRST hello only (§3: "set on first
-// /api/hello" — subsequent hellos must not move the pairing time).
-import { and, eq, isNull, sql } from "drizzle-orm";
+// exactly `{}`, sets the authenticating token's paired_at on its FIRST hello
+// only (§3) — subsequent hellos must not move the pairing time.
 import { z } from "zod";
 import { db } from "../../../db";
-import { apiTokens } from "../../../db/schema";
 import { authenticateApiToken } from "../../../lib/apiTokenAuth";
+import { markTokenPaired } from "../../../lib/pairing";
 
 // Node runtime: the postgres driver (and node:crypto) need it.
 export const runtime = "nodejs";
@@ -34,11 +33,7 @@ export async function POST(request: Request) {
 		);
 	}
 
-	// Set paired_at ONLY if currently null, preserving the first-pair time.
-	await db
-		.update(apiTokens)
-		.set({ pairedAt: sql`now()` })
-		.where(and(eq(apiTokens.userId, auth.userId), isNull(apiTokens.pairedAt)));
+	await markTokenPaired(db, auth.tokenId);
 
 	return Response.json({ ok: true });
 }
